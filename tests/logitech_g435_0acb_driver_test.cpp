@@ -1,6 +1,5 @@
-// Logitech G435 on the 046D:0ACB dongle: bridge messages, reply parsing, poll gate and charging inference.
-// Reply bytes are the captures published by deddroid/logitech-g435-battery (src/protocol.rs tests, issue #3)
-// and minchiki/g435-hub (hub/src/hid.rs tests).
+// Logitech G435 on the 046D:0ACB dongle: SetFeature bridge messages, battery parsing, poll gate
+// and charging inference. Framing matches the hardware-verified wireless-battery-g435 / fr0styJS path.
 #include "../src/drivers/logitech_g435_0acb.h"
 #include "../src/drivers/logitech_g435_0adf.h"
 
@@ -18,56 +17,36 @@ static std::vector<std::uint8_t> Hex(const std::string& s) {
 int main() {
     using namespace G435Acb;
 
-    // Requests as sent in the trace of deddroid's issue #3 (enter, connect status, battery, leave).
-    assert(Enter() == Hex("060103"));
-    assert(Leave() == Hex("060803"));
-    assert(Send(Pa(kCatWireless, 1, 1, { kGetConnect })) == Hex("060403060050410e0101e3"));
-    assert(Send(Pa(kCatOta, 2, 1, { 0x00, 0x31 })) == Hex("060403070050410602010031"));
-    assert(Send(Pa(kCatWireless, 3, 2, { kSetMode, 0x01 })) == Hex("060403070050410e0302e101"));
-    assert(NextSeq(1) == 2 && NextSeq(126) == 127 && NextSeq(127) == 1);
+    // Feature-report bridge (SetFeature), not the interrupt Write framing.
+    assert(Enter() == Hex("06010300000000"));
+    assert(Leave() == Hex("06080300000000"));
+    assert(Send(RemoteMode(true)) == Hex("060403000750410e0002e101"));
+    assert(Send(GetBattery()) == Hex("060403000750410600010031"));
+    assert(Send(RemoteMode(false)) == Hex("060403000750410e0002e100"));
 
-    // ACKs on the input endpoint; a volume-key report (ID 3) is not one.
-    auto ack = Hex("065a000000000000");
-    assert(ParseAck(ack.data(), ack.size()) == kAckOk);
-    auto already = Hex("06fe");
-    assert(ParseAck(already.data(), already.size()) == kAckAlready);
-    auto key = Hex("0301000000");
-    assert(ParseAck(key.data(), key.size()) == -1);
-    auto empty = Hex("06ffffffff");
-    assert(IsEmpty(empty.data(), empty.size()));
-
-    // GET_BATTERY replies: 4146 mV (deddroid) and 3768 mV (minchiki, "dongle 2026-11-01").
+    // GET_BATTERY fragment: 06 <seq|80> 00 <mV LE>. Working fork uses seq 0 → 06 80 00.
+    auto feat = Hex("0650490700068000000f0000");  // 3840 mV (LE)
+    assert(ParseBatteryRaw(feat.data(), feat.size()) == 3840 && IsBatteryMv(3840));
+    // Same fragment with a non-zero seq (deddroid captures use 06 82 00 …).
     auto b1 = Hex("06504901c875480d00070006820032100000ffffff");
     assert(ParseBatteryRaw(b1.data(), b1.size()) == 4146 && IsBatteryMv(4146));
-    assert(!IsEmpty(b1.data(), b1.size()));
     auto b2 = Hex("06504901c6272c1e000700068400b80e0000ffff");
     assert(ParseBatteryRaw(b2.data(), b2.size()) == 3768);
-    // From issue #3: ...00 06 82 00 d6 0e = 3798 mV.
-    auto b3 = Hex("0650490100000000000700068200d60e0000ffff");
-    assert(ParseBatteryRaw(b3.data(), b3.size()) == 3798);
-    // Remote mode 0: the dongle answers itself with 210, which is not a headset voltage.
+    // Local-mode junk from the dongle (~102–210 mV) must be rejected.
+    auto junk = Hex("0680006600");  // 102 mV
+    assert(ParseBatteryRaw(junk.data(), junk.size()) == 102 && !IsBatteryMv(102));
     auto wrong = Hex("06504901c0d64300000700068200d2000000ffff");
     assert(ParseBatteryRaw(wrong.data(), wrong.size()) == 210 && !IsBatteryMv(210));
-    // Without the 0x80 flag on the sequence byte it is not a reply.
+    // Without the 0x80 flag it is not a reply.
     auto noflag = Hex("06504901000000000007000602003210");
     assert(ParseBatteryRaw(noflag.data(), noflag.size()) == -1);
+    assert(ParseBatteryRaw(nullptr, 8) == -1);
 
-    // Remote "get" replies.
-    auto mode1 = Hex("0650490ec7000000000200e001ffff");
-    assert(ParseRemoteValue(mode1.data(), mode1.size(), 0xE0) == 1);
-    auto mode0 = Hex("0650490ec5000000000200e000ffff");
-    assert(ParseRemoteValue(mode0.data(), mode0.size(), 0xE0) == 0);
-    auto conn = Hex("0650490ec2000000000200e301ffff");
-    assert(ParseRemoteValue(conn.data(), conn.size(), kGetConnect) == 1);
-    assert(ParseRemoteValue(conn.data(), conn.size(), 0xE0) == -1);
-    auto connOff = Hex("0650490ec4000000000200e300ffff");
-    assert(ParseRemoteValue(connOff.data(), connOff.size(), kGetConnect) == 0);
-
-    // Same Li-Po curve as deddroid (and the 0ADF driver).
+    // Same Li-Po curve as the 0ADF driver.
     assert(G435Adf::Percent(4146) == 95 && G435Adf::Percent(3725) == 40);
     assert(G435Adf::Percent(4300) == 100 && G435Adf::Percent(3300) == 0);
 
-    // Gate: first poll reads at once, a newly plugged dongle settles, reads are 15 min apart, failures 5 min.
+    // Gate: first poll reads at once, a newly plugged dongle settles, reads are 45 min apart.
     {
         Gate g;
         assert(!g.Due(0));
@@ -77,7 +56,12 @@ int main() {
         assert(!g.Due(1000 + kIntervalMs - 1) && g.Due(1000 + kIntervalMs));
         g.Done(1000 + kIntervalMs, false);
         assert(!g.Due(1000 + kIntervalMs + kRetryMs - 1) && g.Due(1000 + kIntervalMs + kRetryMs));
-        static_assert(kRetryMs >= 5 * 60 * 1000, "never more often than every 5 minutes");
+        g.Force(0);
+        assert(g.Due(0));
+    }
+    static_assert(kRetryMs >= 5 * 60 * 1000, "never more often than every 5 minutes");
+    static_assert(kIntervalMs >= 15 * 60 * 1000, "successful reads stay rare (audio mute)");
+    {
         Gate plugged;
         plugged.Seen(5000, true);
         assert(!plugged.Due(5000) && plugged.Due(5000 + kSettleMs));

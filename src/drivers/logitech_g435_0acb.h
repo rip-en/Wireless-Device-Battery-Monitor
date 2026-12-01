@@ -1,9 +1,9 @@
 #pragma once
-// Pure (I/O-free) parts of the Logitech G435 protocol on the older 046D:0ACB LIGHTSPEED dongle: the
-// report-6 bridge messages, the "PA" replies, the poll gate and the charging inference. Kept independent
-// of Win32 so they can be tested without the headset. See logitech_g435_0acb.cpp for the session.
-// Protocol: github.com/deddroid/logitech-g435-battery (MIT, docs/PROTOCOL.md, src/protocol.rs), building
-// on endes' write-up; charging inference after github.com/minchiki/g435-hub (MIT, docs/battery.md).
+// Pure (I/O-free) parts of the Logitech G435 protocol on the older 046D:0ACB LIGHTSPEED dongle.
+// Transport is HidD_SetFeature on report 6 of the FFC0 collection (64-byte feature reports), matching
+// fr0styJS/g435-lightspeed-battery and the hardware-verified wireless-battery-g435 fork — not interrupt
+// Write + ACK. See logitech_g435_0acb.cpp for the session.
+// Charging inference after github.com/minchiki/g435-hub (MIT, docs/battery.md).
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -14,64 +14,64 @@ namespace G435Acb {
 constexpr std::uint8_t kReportId = 0x06;
 constexpr std::uint8_t kCatOta = 0x06;
 constexpr std::uint8_t kCatWireless = 0x0E;
-constexpr std::uint8_t kGetConnect = 0xE3;
 constexpr std::uint8_t kSetMode = 0xE1;
-constexpr std::uint8_t kAckOk = 0x5A, kAckAlready = 0xFE;
 
-// Bridge messages, sent as output report 6 (zero-padded to 515 bytes by the HID layer).
-inline std::vector<std::uint8_t> Enter() { return { kReportId, 0x01, 0x03 }; }
-inline std::vector<std::uint8_t> Leave() { return { kReportId, 0x08, 0x03 }; }
+// Feature-report bridge messages (zero-padded to 64 bytes by HidDev::SetFeature).
+inline std::vector<std::uint8_t> Enter() {
+    return { kReportId, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00 };
+}
+inline std::vector<std::uint8_t> Leave() {
+    return { kReportId, 0x08, 0x03, 0x00, 0x00, 0x00, 0x00 };
+}
 
 // "PA" command for the radio SoC: 50 41 <category> <seq> <length field> <payload...>.
+// The verified Realtek path keeps seq at 0 (same bytes as fr0styJS / PR #93).
 inline std::vector<std::uint8_t> Pa(std::uint8_t category, std::uint8_t seq, std::uint8_t len,
                                     std::initializer_list<std::uint8_t> payload) {
     std::vector<std::uint8_t> cmd = { 0x50, 0x41, category, seq, len };
-    cmd.insert(cmd.end(), payload);
+    cmd.insert(cmd.end(), payload.begin(), payload.end());
     return cmd;
 }
 
-// 06 04 03 <len lo> <len hi> <PA command>: pass a command to the SoC (output-report format, 16-bit length).
+// Feature-report pass-through: 06 04 03 00 <8-bit len> <PA...> (NOT the 16-bit Write framing).
 inline std::vector<std::uint8_t> Send(const std::vector<std::uint8_t>& pa) {
-    std::vector<std::uint8_t> r = { kReportId, 0x04, 0x03, (std::uint8_t)(pa.size() & 0xFF), (std::uint8_t)(pa.size() >> 8) };
+    std::vector<std::uint8_t> r;
+    r.reserve(5 + pa.size());
+    r.push_back(kReportId);
+    r.push_back(0x04);
+    r.push_back(0x03);
+    r.push_back(0x00);
+    r.push_back((std::uint8_t)pa.size());
     r.insert(r.end(), pa.begin(), pa.end());
     return r;
 }
 
-// Sequence numbers run 1..127.
-inline std::uint8_t NextSeq(std::uint8_t seq) { return (std::uint8_t)(seq % 127 + 1); }
-
-// Bridge ACK on the input endpoint: 06 5A (ok) or 06 FE (already in the bootloader). Volume-key reports
-// (other report IDs) are not ACKs. Returns the ACK byte, or -1.
-inline int ParseAck(const std::uint8_t* data, std::size_t size) {
-    return size >= 2 && data[0] == kReportId ? data[1] : -1;
+inline std::vector<std::uint8_t> RemoteMode(bool remote) {
+    return Pa(kCatWireless, 0x00, 0x02, { kSetMode, (std::uint8_t)(remote ? 0x01 : 0x00) });
 }
 
-// A feature-report read with nothing in it: 06 FF FF ...
-inline bool IsEmpty(const std::uint8_t* data, std::size_t size) { return size < 2 || data[1] == 0xFF; }
-
-// Value of a wireless-category "get" reply: 02 00 <cmd> <value>. Returns -1 when absent.
-inline int ParseRemoteValue(const std::uint8_t* data, std::size_t size, std::uint8_t cmd) {
-    for (std::size_t i = 0; i + 4 <= size; i++)
-        if (data[i] == 0x02 && data[i + 1] == 0x00 && data[i + 2] == cmd) return data[i + 3];
-    return -1;
+inline std::vector<std::uint8_t> GetBattery() {
+    return Pa(kCatOta, 0x00, 0x01, { 0x00, 0x31 });
 }
 
-// GET_BATTERY reply, whatever value it carries: 07 00 06 <seq|80> 00 <mV lo> <mV hi>. Returns -1 when absent.
+// GET_BATTERY fragment inside a feature report: 06 <seq|0x80> 00 <mV u16 LE>.
+// Returns -1 when absent. Local-mode junk from the dongle is a small value (~102–210).
 inline int ParseBatteryRaw(const std::uint8_t* data, std::size_t size) {
-    for (std::size_t i = 0; i + 7 <= size; i++)
-        if (data[i] == 0x07 && data[i + 1] == 0x00 && data[i + 2] == kCatOta && (data[i + 3] & 0x80) && data[i + 4] == 0x00)
-            return data[i + 5] | (data[i + 6] << 8);
+    if (!data) return -1;
+    for (std::size_t i = 0; i + 5 <= size; i++) {
+        if (data[i] == 0x06 && (data[i + 1] & 0x80) && data[i + 2] == 0x00)
+            return (int)(data[i + 3] | (data[i + 4] << 8));
+    }
     return -1;
 }
 
-// In remote mode 0 the dongle answers GET_BATTERY itself with a small meaningless value (105, 210 seen).
-inline bool IsBatteryMv(int mv) { return mv >= 2500 && mv <= 4600; }
+inline bool IsBatteryMv(int mv) { return mv >= 3000 && mv <= 4500; }
 
-// When a read may run. Each read stops the dongle's audio and microphone for about 0.6 s, so reads are
-// rare, a newly plugged dongle settles first, and a failed read is retried only after kRetryMs.
-constexpr std::uint64_t kIntervalMs = 15 * 60 * 1000;  // deddroid's default
-constexpr std::uint64_t kRetryMs = 5 * 60 * 1000;      // after a failed read; never sooner
-constexpr std::uint64_t kSettleMs = 15 * 1000;         // a dongle that just appeared is left alone this long
+// Each read mutes USB audio for about a second, so reads stay rare. A failed read (headset off) is
+// retried after kRetryMs. A dongle that just appeared settles first.
+constexpr std::uint64_t kIntervalMs = 45ull * 60 * 1000;
+constexpr std::uint64_t kRetryMs = 5ull * 60 * 1000;
+constexpr std::uint64_t kSettleMs = 20ull * 1000;
 
 class Gate {
 public:
@@ -83,15 +83,16 @@ public:
     }
     bool Due(std::uint64_t now) const { return seen_ && now >= next_; }
     void Done(std::uint64_t now, bool ok) { next_ = now + (ok ? kIntervalMs : kRetryMs); }
+    void Force(std::uint64_t now) { next_ = now; }
 
 private:
     bool seen_ = false;
     std::uint64_t next_ = 0;
 };
 
-// The dongle has no charging signal (neither project found one), so charging is inferred from the voltage,
-// after minchiki's rules: a rise of at least 30 mV between neighbouring readings (at most 2 h apart) starts
-// it, and it holds until the voltage falls more than 15 mV below the highest reading since.
+// The dongle has no charging signal, so charging is inferred from the voltage (minchiki): a rise of
+// at least 30 mV between neighbouring readings (at most 2 h apart) starts it, and it holds until the
+// voltage falls more than 15 mV below the highest reading since.
 struct ChargeInference {
     int lastMv = -1;
     std::uint64_t lastAt = 0;
